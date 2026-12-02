@@ -1,6 +1,6 @@
 name: "Build PHP bulk (linux amd64, cli + fpm)"
 
-# Builds a fully static PHP (musl, x86_64) with StaticPHP v3, checked out from
+# Builds a fully static PHP (musl, x86_64) with StaticPHP 3.x, checked out from
 # upstream at build time, so this repo never needs to be synced.
 # Default extension set = https://dl.static-php.dev/v3/php-bin/bulk/
 
@@ -8,20 +8,20 @@ on:
   workflow_dispatch:
     inputs:
       php-version:
-        description: Exact PHP version (x.y.z), e.g. 8.5.12
+        description: Exact PHP version (x.y.z), e.g. 8.5.13
         required: true
-        default: '8.5.12'
+        default: '8.5.13'
         type: string
       spc-ref:
-        description: Upstream crazywhalecc/static-php-cli branch, tag or commit SHA
+        description: Upstream crazywhalecc/static-php-cli tag, branch or commit SHA (v3 = latest development)
         required: true
-        default: 'v3'
+        default: '3.0.0'
         type: string
       extensions:
         description: Extensions (comma separated)
         required: true
         type: string
-        default: "apcu,bcmath,bz2,calendar,ctype,curl,dba,dom,event,exif,fileinfo,filter,ftp,gd,gmp,iconv,imagick,imap,intl,mbregex,mbstring,mysqli,mysqlnd,opcache,openssl,opentelemetry,pcntl,pdo,pdo_mysql,pgsql,phar,posix,protobuf,readline,redis,session,shmop,simplexml,soap,sockets,sodium,sqlite3,sysvmsg,sysvsem,sysvshm,tokenizer,xml,xmlreader,xmlwriter,xsl,zip,zlib"
+        default: "apcu,bcmath,bz2,calendar,ctype,curl,dba,dom,event,exif,fileinfo,filter,ftp,gd,gmp,iconv,imagick,imap,intl,mbregex,mbstring,mysqli,mysqlnd,opcache,openssl,opentelemetry,pcntl,pdo,pdo_mysql,pgsql,phar,posix,protobuf,readline,redis,session,shmop,simplexml,soap,sockets,sodium,sqlite3,swoole,swoole-hook-mysql,swoole-hook-pgsql,swoole-hook-sqlite,sysvmsg,sysvsem,sysvshm,tokenizer,xml,xmlreader,xmlwriter,xsl,zip,zlib"
       debug:
         description: Show full build logs
         type: boolean
