@@ -107,6 +107,19 @@ jobs:
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
 
+      - name: "Show build log tail on failure"
+        if: failure()
+        run: |
+          # log/ is written inside the build container as root
+          for f in log/spc.shell.log log/spc.output.log; do
+            sudo test -f "$f" || continue
+            echo "::group::$f (last 300 lines)"
+            sudo tail -n 300 "$f"
+            echo "::endgroup::"
+          done
+          echo "--- compiler errors ---"
+          sudo grep -nE "error:|Error [0-9]+" log/spc.shell.log | tail -n 60 || true
+
       - name: "Upload logs on failure"
         if: failure()
         uses: actions/upload-artifact@v4
