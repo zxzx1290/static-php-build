@@ -178,7 +178,7 @@ jobs:
           compression-level: 0
 
   test:
-    name: "Test (worker, session, upload, MySQL, Redis, HTTPS, reload)"
+    name: "Test (worker, session, upload, MySQL, PostgreSQL, Redis, HTTPS, reload)"
     needs: build
     runs-on: ubuntu-24.04
     timeout-minutes: 20
@@ -192,6 +192,16 @@ jobs:
           - 3306:3306
         options: >-
           --health-cmd "mysqladmin ping -h 127.0.0.1 -proot"
+          --health-interval 5s --health-timeout 5s --health-retries 30
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: app
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -h 127.0.0.1 -U postgres"
           --health-interval 5s --health-timeout 5s --health-retries 30
       redis:
         image: redis:7
@@ -263,6 +273,19 @@ jobs:
           $my->query("INSERT INTO t (v) VALUES ('mysqli')");
           $myCount = (int) $my->query("SELECT COUNT(*) FROM t WHERE v = 'mysqli'")->fetch_row()[0];
           echo "pdo=$pdoCount mysqli=$myCount server=", $my->server_info, "\n";
+          PHP
+          cat > app/public/pgsql.php <<'PHP'
+          <?php
+          header('Content-Type: text/plain');
+          $pdo = new PDO('pgsql:host=127.0.0.1;port=5432;dbname=app', 'postgres', 'postgres',
+              [PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION]);
+          $pdo->exec('CREATE TABLE IF NOT EXISTS t (id SERIAL PRIMARY KEY, v TEXT)');
+          $pdo->prepare('INSERT INTO t (v) VALUES (?)')->execute(['pdo']);
+          $pdoCount = (int) $pdo->query("SELECT COUNT(*) FROM t WHERE v = 'pdo'")->fetchColumn();
+          $pg = pg_connect('host=127.0.0.1 port=5432 dbname=app user=postgres password=postgres');
+          pg_query_params($pg, 'INSERT INTO t (v) VALUES ($1)', ['pgsql']);
+          $pgCount = (int) pg_fetch_result(pg_query($pg, "SELECT COUNT(*) FROM t WHERE v = 'pgsql'"), 0, 0);
+          echo "pdo=$pdoCount pgsql=$pgCount server=", pg_version($pg)['server'], "\n";
           PHP
           cat > app/public/redis.php <<'PHP'
           <?php
@@ -357,6 +380,11 @@ jobs:
           out=$(get https://localhost:8443/mysql.php) || fail "mysql.php failed"
           [[ "$out" =~ ^pdo=1\ mysqli=1\ server=8\. ]] || fail "mysql: unexpected '$out'"
           echo "ok - mysql: $out"
+
+          # PostgreSQL through pdo_pgsql and pgsql
+          out=$(get https://localhost:8443/pgsql.php) || fail "pgsql.php failed"
+          [[ "$out" =~ ^pdo=1\ pgsql=1\ server=17\. ]] || fail "pgsql: unexpected '$out'"
+          echo "ok - pgsql: $out"
 
           # Redis
           expect "redis #1" "incr=1 get=hello" "$(get https://localhost:8443/redis.php)"
