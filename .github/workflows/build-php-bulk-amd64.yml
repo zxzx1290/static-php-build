@@ -61,6 +61,23 @@ jobs:
           echo "sha=$sha" >> "$GITHUB_OUTPUT"
           echo "StaticPHP commit: $sha" >> "$GITHUB_STEP_SUMMARY"
 
+      - name: "Fetch ext-event from PECL"
+        # StaticPHP downloads ext-event from bitbucket.org/osmanov/pecl-event,
+        # which now answers 410 Gone. Use the same release from pecl.php.net.
+        run: |
+          set -euo pipefail
+          f=config/pkg/ext/ext-event.yml
+          if grep -q "bitbucket.org/osmanov/pecl-event" "$f"; then
+            sed -i -e 's/^      type: url$/      type: pecl/' \
+                   -e "s#^      url: 'https://bitbucket.org/osmanov/pecl-event/.*'\$#      name: event#" "$f"
+            grep -q '^      type: pecl$' "$f" && grep -q '^      name: event$' "$f" \
+              || { echo "::error::Could not rewrite $f"; cat "$f"; exit 1; }
+            echo "ext-event: from PECL" >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "$f no longer uses bitbucket; leaving it unchanged"
+          fi
+          sed -n 1,8p "$f"
+
       - name: "Build PHP"
         run: |
           # php-src only from php.net (--dl-no-alt): phpmirror.static-php.dev can lag behind releases
