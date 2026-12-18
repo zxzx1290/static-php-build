@@ -1,0 +1,382 @@
+name: "Build FrankenPHP (linux amd64, musl static)"
+
+# Builds a fully static FrankenPHP binary (musl, x86_64) following upstream's
+# static.yaml "static-builder-musl" flow (docker buildx bake + docker run), with
+# a different PHP version. The extension set is upstream's craft.yml; the build
+# fails unless get_loaded_extensions() matches upstream's release binary.
+
+on:
+  workflow_dispatch:
+    inputs:
+      frankenphp-version:
+        description: FrankenPHP release tag (php/frankenphp), e.g. v1.14.2
+        required: true
+        default: 'v1.14.2'
+        type: string
+      php-version:
+        description: Exact PHP version (x.y.z), e.g. 8.5.14
+        required: true
+        default: '8.5.14'
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  FP_TAG: ${{ inputs.frankenphp-version }}
+  PHP_VERSION: ${{ inputs.php-version }}
+  BINARY: frankenphp-linux-x86_64
+
+jobs:
+  build:
+    name: "FrankenPHP ${{ inputs.frankenphp-version }} + PHP ${{ inputs.php-version }}"
+    runs-on: ubuntu-24.04
+    timeout-minutes: 300
+    outputs:
+      artifact: ${{ steps.dist.outputs.artifact }}
+    steps:
+      - name: "Validate inputs"
+        run: |
+          if ! [[ "$FP_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::frankenphp-version must be a vX.Y.Z tag, got '$FP_TAG'"
+            exit 1
+          fi
+          if ! [[ "$PHP_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::php-version must be an exact x.y.z version, got '$PHP_VERSION'"
+            exit 1
+          fi
+
+      - name: "Checkout FrankenPHP (upstream)"
+        uses: actions/checkout@v4
+        with:
+          repository: php/frankenphp
+          ref: ${{ inputs.frankenphp-version }}
+          persist-credentials: false
+
+      - name: "Patch craft.yml"
+        # The custom-git ext-* entries are development branches for PHP 8.6;
+        # drop them so the regular releases are used. Keep the libaom pin.
+        run: |
+          set -euo pipefail
+          sed -i -E '/^    - "ext-[^"]+"$/d' craft.yml
+          if grep -nE '^\s*- "ext-' craft.yml; then
+            echo "::error::ext-* entries left in custom-git"
+            exit 1
+          fi
+          if ! grep -q '^    - "libaom:v3.15.3:https://aomedia.googlesource.com/aom"$' craft.yml; then
+            echo "::error::libaom:v3.15.3 is missing from custom-git"
+            exit 1
+          fi
+          git diff -- craft.yml
+          {
+            echo "FrankenPHP: $FP_TAG ($(git rev-parse HEAD))"
+            echo "PHP: $PHP_VERSION"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: "Build the static builder image"
+        run: |
+          # Same VERSION as upstream's release job (tag without the "v")
+          export VERSION="${FP_TAG#v}" SHA="$(git rev-parse HEAD)"
+          docker buildx bake --load --pull static-builder-musl \
+            --set '*.tags=frankenphp-static-builder-musl:ci' \
+            --set '*.platform=linux/amd64'
+
+      - name: "Build FrankenPHP"
+        run: |
+          mkdir -p output
+          docker run --rm --platform=linux/amd64 --ulimit nofile=8192:8192 \
+            -v "${PWD}/output:/output" \
+            -e OUTPUT_DIR=/output -e SPC_LOGS_DIR=/output/log \
+            -e GITHUB_TOKEN -e PHP_VERSION \
+            frankenphp-static-builder-musl:ci
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: "Verify binary"
+        run: |
+          set -euo pipefail
+          bin="output/$BINARY"
+          "$bin" version
+          "$bin" build-info
+          file "$bin"
+          file "$bin" | grep -q 'statically linked\|static-pie linked' || { echo "::error::$BINARY is not statically linked"; exit 1; }
+          for m in frankenphp http.encoders.br http.handlers.mercure http.handlers.vulcain; do
+            "$bin" list-modules | grep -qxF "$m" || { echo "::error::Caddy module $m missing"; exit 1; }
+          done
+
+          actual=$("$bin" php-cli -r 'echo PHP_VERSION;')
+          if [ "$actual" != "$PHP_VERSION" ]; then
+            echo "::error::Expected PHP $PHP_VERSION but built $actual"
+            exit 1
+          fi
+
+          # Extensions must match upstream's release binary of the same tag
+          gh release download "$FP_TAG" --repo php/frankenphp --pattern "$BINARY" --dir official
+          chmod +x "official/$BINARY"
+          dump='$e = get_loaded_extensions(); sort($e, SORT_STRING); echo implode("\n", $e), "\n";'
+          "official/$BINARY" php-cli -r "$dump" > ext-official.txt
+          "$bin" php-cli -r "$dump" > ext-built.txt
+          echo "official: PHP $("official/$BINARY" php-cli -r 'echo PHP_VERSION;'), $(wc -l < ext-official.txt) extensions"
+          echo "built:    PHP $actual, $(wc -l < ext-built.txt) extensions"
+          if ! diff -u ext-official.txt ext-built.txt; then
+            echo "::error::get_loaded_extensions() differs from official $FP_TAG $BINARY (- official, + built)"
+            exit 1
+          fi
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: "Collect release files"
+        id: dist
+        run: |
+          set -euo pipefail
+          out=dist-out
+          mkdir -p "$out"
+          cp "output/$BINARY" "$out/"
+          (cd "$out" && sha256sum "$BINARY" > SHA256SUMS)
+          {
+            echo "frankenphp: $FP_TAG ($(git rev-parse HEAD))"
+            echo "php-version: $PHP_VERSION"
+            echo
+            "$out/$BINARY" build-info
+            echo
+            echo "extensions:"
+            cat ext-built.txt
+          } > "$out/BUILD-INFO.txt"
+          {
+            echo '```'
+            cat "$out/SHA256SUMS"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "artifact=frankenphp-${FP_TAG#v}-php-${PHP_VERSION}-linux-x86_64" >> "$GITHUB_OUTPUT"
+
+      - name: "Show build log tail on failure"
+        if: failure()
+        run: |
+          for f in output/log/spc.shell.log output/log/spc.output.log; do
+            sudo test -f "$f" || continue
+            echo "::group::$f (last 300 lines)"
+            sudo tail -n 300 "$f"
+            echo "::endgroup::"
+          done
+          echo "--- compiler errors ---"
+          sudo grep -nE "error:|Error [0-9]+" output/log/spc.shell.log 2>/dev/null | tail -n 60 || true
+
+      - name: "Upload logs on failure"
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: frankenphp-logs-${{ inputs.php-version }}-linux-x86_64
+          path: output/log/
+          if-no-files-found: ignore
+
+      - name: "Upload binary"
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.dist.outputs.artifact }}
+          path: dist-out/
+          if-no-files-found: error
+          compression-level: 0
+
+  test:
+    name: "Test (worker, session, upload, MySQL, Redis, HTTPS, reload)"
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    services:
+      mysql:
+        image: mysql:8.4
+        env:
+          MYSQL_ROOT_PASSWORD: root
+          MYSQL_DATABASE: app
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd "mysqladmin ping -h 127.0.0.1 -proot"
+          --health-interval 5s --health-timeout 5s --health-retries 30
+      redis:
+        image: redis:7
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s --health-timeout 5s --health-retries 30
+    steps:
+      - name: "Download binary"
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ needs.build.outputs.artifact }}
+          path: dist
+
+      - name: "Check SHA256SUMS"
+        working-directory: dist
+        run: |
+          sha256sum -c SHA256SUMS
+          chmod +x "$BINARY"
+
+      - name: "Write test app"
+        run: |
+          set -euo pipefail
+          mkdir -p app/public data uploads
+          cat > app/public/worker.php <<'PHP'
+          <?php
+          $count = 0;
+          $handler = static function () use (&$count): void {
+              $count++;
+              header('Content-Type: text/plain');
+              echo "count=$count\n";
+          };
+          while (frankenphp_handle_request($handler)) {
+              gc_collect_cycles();
+          }
+          PHP
+          cat > app/public/session.php <<'PHP'
+          <?php
+          session_start();
+          $_SESSION['n'] = ($_SESSION['n'] ?? 0) + 1;
+          header('Content-Type: text/plain');
+          echo "n={$_SESSION['n']}\n";
+          PHP
+          cat > app/public/upload.php <<'PHP'
+          <?php
+          header('Content-Type: text/plain');
+          $f = $_FILES['file'] ?? null;
+          if (!$f || $f['error'] !== UPLOAD_ERR_OK) {
+              http_response_code(400);
+              exit('upload error ' . ($f['error'] ?? 'none') . "\n");
+          }
+          $dest = ($_SERVER['UPLOAD_DIR'] ?? getenv('UPLOAD_DIR')) . '/' . basename($f['name']);
+          if (!move_uploaded_file($f['tmp_name'], $dest)) {
+              http_response_code(500);
+              exit("move failed\n");
+          }
+          echo $f['size'], ' ', hash_file('sha256', $dest), "\n";
+          PHP
+          cat > app/public/mysql.php <<'PHP'
+          <?php
+          header('Content-Type: text/plain');
+          $pdo = new PDO('mysql:host=127.0.0.1;port=3306;dbname=app', 'root', 'root',
+              [PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION]);
+          $pdo->exec('CREATE TABLE IF NOT EXISTS t (id INT AUTO_INCREMENT PRIMARY KEY, v VARCHAR(32))');
+          $pdo->prepare('INSERT INTO t (v) VALUES (?)')->execute(['pdo']);
+          $pdoCount = (int) $pdo->query("SELECT COUNT(*) FROM t WHERE v = 'pdo'")->fetchColumn();
+          $my = new mysqli('127.0.0.1', 'root', 'root', 'app', 3306);
+          $my->query("INSERT INTO t (v) VALUES ('mysqli')");
+          $myCount = (int) $my->query("SELECT COUNT(*) FROM t WHERE v = 'mysqli'")->fetch_row()[0];
+          echo "pdo=$pdoCount mysqli=$myCount server=", $my->server_info, "\n";
+          PHP
+          cat > app/public/redis.php <<'PHP'
+          <?php
+          header('Content-Type: text/plain');
+          $r = new Redis();
+          $r->connect('127.0.0.1', 6379);
+          $r->set('greeting', 'hello');
+          echo 'incr=', $r->incr('hits'), ' get=', $r->get('greeting'), "\n";
+          PHP
+          cat > app/public/info.php <<'PHP'
+          <?php
+          header('Content-Type: text/plain');
+          echo PHP_VERSION, ' ', PHP_SAPI, ' https=', $_SERVER['HTTPS'] ?? 'off', "\n";
+          PHP
+          dd if=/dev/urandom of=upload.bin bs=1M count=1 status=none
+
+      - name: "Run tests"
+        env:
+          XDG_DATA_HOME: ${{ github.workspace }}/data
+          XDG_CONFIG_HOME: ${{ github.workspace }}/data
+          UPLOAD_DIR: ${{ github.workspace }}/uploads
+          APP_ROOT: ${{ github.workspace }}/app/public
+        run: |
+          set -euo pipefail
+          bin="$PWD/dist/$BINARY"
+
+          write_caddyfile() {
+            cat > Caddyfile <<EOF
+          {
+          	admin localhost:2019
+          	skip_install_trust
+          	frankenphp
+          }
+
+          https://localhost:8443 {
+          	tls internal
+          	header X-Config-Gen $1
+          	root * ${APP_ROOT}
+          	php_server {
+          		env UPLOAD_DIR ${UPLOAD_DIR}
+          		worker {
+          			file ${APP_ROOT}/worker.php
+          			num 1
+          		}
+          	}
+          }
+          EOF
+          }
+
+          fail() { echo "::error::$*"; echo "--- server log ---"; cat server.log || true; exit 1; }
+          get() { curl -fsS --cacert "$XDG_DATA_HOME/caddy/pki/authorities/local/root.crt" "$@"; }
+          expect() { # name, expected, actual
+            if [ "$2" != "$3" ]; then fail "$1: expected '$2', got '$3'"; fi
+            echo "ok - $1: $3"
+          }
+
+          write_caddyfile 1
+          "$bin" run --config Caddyfile > server.log 2>&1 &
+          server_pid=$!
+          for i in $(seq 1 60); do
+            if [ -f "$XDG_DATA_HOME/caddy/pki/authorities/local/root.crt" ] \
+              && get -o /dev/null https://localhost:8443/info.php 2>/dev/null; then
+              break
+            fi
+            kill -0 "$server_pid" 2>/dev/null || fail "frankenphp exited during startup"
+            sleep 1
+          done
+
+          # HTTPS: certificate from Caddy's internal CA, verified against its root (no -k)
+          expect "https info" "$PHP_VERSION frankenphp https=on" "$(get https://localhost:8443/info.php)"
+          expect "http version" "2" "$(get -o /dev/null -w '%{http_version}' https://localhost:8443/info.php)"
+
+          # Worker mode: state survives between requests handled by the same worker
+          expect "worker #1" "count=1" "$(get https://localhost:8443/worker.php)"
+          expect "worker #2" "count=2" "$(get https://localhost:8443/worker.php)"
+          expect "worker #3" "count=3" "$(get https://localhost:8443/worker.php)"
+
+          # Sessions: counter accumulates with the same cookie, restarts without it
+          rm -f cookies.txt
+          expect "session #1" "n=1" "$(get -c cookies.txt -b cookies.txt https://localhost:8443/session.php)"
+          expect "session #2" "n=2" "$(get -c cookies.txt -b cookies.txt https://localhost:8443/session.php)"
+          expect "session #3" "n=3" "$(get -c cookies.txt -b cookies.txt https://localhost:8443/session.php)"
+          expect "session (new client)" "n=1" "$(get https://localhost:8443/session.php)"
+
+          # File upload: size and SHA-256 of the stored file match what was sent
+          want="$(stat -c %s upload.bin) $(sha256sum upload.bin | cut -d' ' -f1)"
+          expect "upload" "$want" "$(get -F file=@upload.bin https://localhost:8443/upload.php)"
+          cmp upload.bin uploads/upload.bin || fail "uploaded file differs"
+          echo "ok - uploaded file identical"
+
+          # MySQL through pdo_mysql and mysqli
+          out=$(get https://localhost:8443/mysql.php) || fail "mysql.php failed"
+          [[ "$out" =~ ^pdo=1\ mysqli=1\ server=8\. ]] || fail "mysql: unexpected '$out'"
+          echo "ok - mysql: $out"
+
+          # Redis
+          expect "redis #1" "incr=1 get=hello" "$(get https://localhost:8443/redis.php)"
+          expect "redis #2" "incr=2 get=hello" "$(get https://localhost:8443/redis.php)"
+
+          # Reload: new config applied by the same process, workers restarted
+          expect "config gen before reload" "1" "$(get -D - -o /dev/null https://localhost:8443/info.php | tr -d '\r' | awk -F': ' 'tolower($1)=="x-config-gen"{print $2}')"
+          write_caddyfile 2
+          "$bin" reload --config Caddyfile --address localhost:2019
+          for i in $(seq 1 20); do
+            gen=$(get -D - -o /dev/null https://localhost:8443/info.php | tr -d '\r' | awk -F': ' 'tolower($1)=="x-config-gen"{print $2}') || true
+            [ "$gen" = "2" ] && break
+            sleep 1
+          done
+          expect "config gen after reload" "2" "$gen"
+          kill -0 "$server_pid" 2>/dev/null || fail "frankenphp process is gone after reload"
+          echo "ok - same process ($server_pid) after reload"
+          expect "worker after reload" "count=1" "$(get https://localhost:8443/worker.php)"
+          expect "session after reload" "n=4" "$(get -c cookies.txt -b cookies.txt https://localhost:8443/session.php)"
+
+          kill "$server_pid"
+          wait "$server_pid" || true
+          echo "All tests passed"
