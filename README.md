@@ -12,8 +12,8 @@ Actions → **Build PHP bulk (linux amd64, cli + fpm)** → Run workflow
 
 | Input | Default | Notes |
 |---|---|---|
-| `php-version` | `8.5.13` | Must be an exact `x.y.z` version |
-| `spc-ref` | `3.0.0` | Upstream tag, branch or commit SHA. `v3` is the development branch |
+| `php-version` | `8.5.14` | Must be an exact `x.y.z` version |
+| `spc-ref` | `3.0.1` | Upstream tag, branch or commit SHA. `v3` is the development branch |
 | `extensions` | bulk set | Same as `dl.static-php.dev/v3/php-bin/bulk` |
 | `debug` | off | Full build logs |
 

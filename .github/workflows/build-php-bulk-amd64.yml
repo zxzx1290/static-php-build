@@ -8,14 +8,14 @@ on:
   workflow_dispatch:
     inputs:
       php-version:
-        description: Exact PHP version (x.y.z), e.g. 8.5.13
+        description: Exact PHP version (x.y.z), e.g. 8.5.14
         required: true
-        default: '8.5.13'
+        default: '8.5.14'
         type: string
       spc-ref:
         description: Upstream crazywhalecc/static-php-cli tag, branch or commit SHA (v3 = latest development)
         required: true
-        default: '3.0.0'
+        default: '3.0.1'
         type: string
       extensions:
         description: Extensions (comma separated)
@@ -61,30 +61,6 @@ jobs:
           echo "sha=$sha" >> "$GITHUB_OUTPUT"
           echo "StaticPHP commit: $sha" >> "$GITHUB_STEP_SUMMARY"
 
-      - name: "Pin libaom to its latest release tag"
-        id: libaom
-        # StaticPHP fetches libaom from its main branch, which is not always
-        # buildable (e.g. main@2f56451: speed_features.c "array type
-        # 'SUBPEL_SEARCH_METHOD[6]' is not assignable"). Use the newest vX.Y.Z tag.
-        run: |
-          set -euo pipefail
-          f=config/pkg/lib/libaom.yml
-          if ! grep -q '^      rev: main$' "$f"; then
-            echo "::error::$f no longer tracks main; review this step"
-            cat "$f"
-            exit 1
-          fi
-          tag=$(git ls-remote --tags --refs https://aomedia.googlesource.com/aom 'refs/tags/v*' \
-            | sed 's#.*refs/tags/##' | { grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' || true; } | sort -V | tail -n1)
-          if [ -z "$tag" ]; then
-            echo "::error::No libaom release tag found"
-            exit 1
-          fi
-          sed -i "s/^      rev: main\$/      rev: $tag/" "$f"
-          grep -n 'rev:' "$f"
-          echo "tag=$tag" >> "$GITHUB_OUTPUT"
-          echo "libaom: $tag" >> "$GITHUB_STEP_SUMMARY"
-
       - name: "Build PHP"
         run: |
           # php-src only from php.net (--dl-no-alt): phpmirror.static-php.dev can lag behind releases
@@ -120,7 +96,6 @@ jobs:
           (cd "$out" && sha256sum php php-fpm > SHA256SUMS)
           {
             echo "spc-commit: ${{ steps.spc.outputs.sha }}"
-            echo "libaom: ${{ steps.libaom.outputs.tag }}"
             echo "php-version: $actual"
             echo "extensions: $EXTENSIONS"
             "$cli" -m
